@@ -815,6 +815,26 @@ export class GameScene extends Phaser.Scene {
   }
 
   /**
+   * 敵L「ランサー」の突進の予告線（GDD §6 v0.24.1。見た目のみ）。
+   * 予備動作で固定された向きへ、突進が届く距離ぶんの線を引く。残り時間が減るほど濃くなる。
+   * 線の向きと長さは core の値（dashAngle・DASH_SPEED×DASH_TIME）をそのまま使うので、
+   * 「予告と違う方向へ飛んでくる」は起きない。
+   */
+  private drawDashWarning(e: TankBody & { dashAngle: number; windupLeft: number }): void {
+    const c = BALANCE.LANCER;
+    const g = this.dynGfx;
+    const reach = c.DASH_SPEED * c.DASH_TIME;
+    const progress = 1 - Math.max(0, e.windupLeft) / c.WINDUP_TIME; // 0→1
+    g.lineStyle(BALANCE.FX.DASH_WARNING_WIDTH, COLORS.LANCER_TURRET, 0.25 + 0.55 * progress);
+    g.lineBetween(
+      e.x,
+      e.y,
+      e.x + Math.cos(e.dashAngle) * reach,
+      e.y + Math.sin(e.dashAngle) * reach,
+    );
+  }
+
+  /**
    * 敵Y「ミラー」の反射装甲（GDD §6 v0.24）。
    * 盾（吸収）と見分けがつくよう、**二重の白い弧**で「鏡面」であることを示す。
    * 判定と同じ角度（ARMOR_ARC）で描くので、見た目と当たり判定がずれない。
@@ -992,6 +1012,8 @@ export class GameScene extends Phaser.Scene {
       if (e.kind === "shielder") this.drawShield(e);
       // 敵Y「ミラー」は反射装甲の弧を描く（正面から撃つと返ってくる向きが読めるように）
       if (e.kind === "mirror") this.drawArmor(e);
+      // 敵L「ランサー」は予備動作のあいだ、突進する線を予告する（見てから横へずれられるように）
+      if (e.kind === "lancer" && e.state === "WINDUP") this.drawDashWarning(e);
     }
     for (const p of world.players) {
       if (!p.alive) continue;

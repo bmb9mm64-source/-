@@ -38,8 +38,9 @@ export type RicochetPolicy = "roll" | "always";
 
 /**
  * 狙い点の差し替え（GDD §6 v0.24。敵T「トラッカー」の偏差射撃で使う）。
- * 標的の現在位置ではない場所を狙わせたいときに渡す。**直接射撃のときだけ**適用され、
+ * 標的の現在位置ではない場所を狙わせたいときに渡す。**結果が使われるのは直接射撃のときだけ**で、
  * 跳弾狙撃の反射点には効かない（反射の幾何は現在位置で解いているため）。
+ * ただし呼び出しは標的がいる限り毎フレーム行う＝solver は内部で観測を続けてよい。
  */
 export type AimSolver = (e: TurretTank, target: TargetInfo, dt: number) => { x: number; y: number };
 
@@ -110,9 +111,11 @@ export function updateTurretAi(
   const tryRicochet =
     policy === "always" ? !direct : e.state === "AIM" && !direct && e.ricochetMode;
   const shot = tryRicochet ? refreshRicochet(e, dt, ctx.stage, p) : clearRicochet(e);
-  // 直接射撃のときだけ狙い点を差し替えられる（偏差射撃。GDD §6 v0.24）
-  const aimAt = shot ? null : (aimSolver?.(e, p, dt) ?? p);
-  const aimTarget = shot ? shot.aimAngle : Math.atan2(aimAt!.y - e.y, aimAt!.x - e.x);
+  // 狙い点の差し替え（偏差射撃。GDD §6 v0.24）。**結果を使うのは直接射撃のときだけ**だが、
+  // 計算そのものは毎フレーム呼ぶ。跳弾狙撃の間だけ呼ばないと、solver 側の「標的の観測」が
+  // 途切れてしまい、再開した瞬間に溜まった移動量を1フレームぶんの速度と取り違える（v0.24.1 で修正）
+  const aimAt = aimSolver ? aimSolver(e, p, dt) : p;
+  const aimTarget = shot ? shot.aimAngle : Math.atan2(aimAt.y - e.y, aimAt.x - e.x);
   e.turretAngle = rotateToward(e.turretAngle, aimTarget + e.jitter, cfg.TURN_SPEED * dt);
 
   // --- 状態遷移 ---

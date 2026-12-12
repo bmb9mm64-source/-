@@ -71,10 +71,17 @@ export function observeTarget(e: TrackerTank, target: TargetInfo, dt: number): v
   if (Number.isFinite(e.seenX) && Number.isFinite(e.seenY)) {
     const rawVx = (target.x - e.seenX) / dt;
     const rawVy = (target.y - e.seenY) / dt;
-    // 指数平滑（時定数 LEAD_SMOOTH 秒）。dt が大きいフレームでも 1 を超えないよう clamp する
-    const k = Math.min(1, dt / c.LEAD_SMOOTH);
-    e.estVx += (rawVx - e.estVx) * k;
-    e.estVy += (rawVy - e.estVy) * k;
+    if (Math.hypot(rawVx, rawVy) > c.LEAD_RESET_SPEED) {
+      // 戦車の動きではありえない速さ＝標的が飛んだ（2人プレイで標的が切り替わった等）。
+      // 位置の飛びを速度として取り込むと狙いが上限いっぱいまで外れるので、推定を捨てて観測し直す
+      e.estVx = 0;
+      e.estVy = 0;
+    } else {
+      // 指数平滑（時定数 LEAD_SMOOTH 秒）。dt が大きいフレームでも 1 を超えないよう clamp する
+      const k = Math.min(1, dt / c.LEAD_SMOOTH);
+      e.estVx += (rawVx - e.estVx) * k;
+      e.estVy += (rawVy - e.estVy) * k;
+    }
   }
   e.seenX = target.x;
   e.seenY = target.y;

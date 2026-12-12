@@ -10,14 +10,18 @@
 import { describe, expect, it } from "vitest";
 import { BALANCE } from "../src/config/balance";
 import type { Bullet } from "../src/core/bullet";
+import { idlePlayerInput } from "../src/core/input";
 import { createLancer, type LancerUpdateContext, updateLancer } from "../src/core/lancer";
+import { hasLineOfSight } from "../src/core/los";
 import {
   armorReflects,
   createMirror,
+  type MirrorTank,
   type MirrorUpdateContext,
   reflectBullet,
   updateMirror,
 } from "../src/core/mirror";
+import { GameWorld } from "../src/core/world";
 import { createTracker, leadPoint, observeTarget, updateTracker } from "../src/core/tracker";
 import { makeBullet, makeStage } from "./helpers";
 
@@ -113,6 +117,15 @@ describe("敵T「トラッカー」（偏差射撃型）", () => {
 });
 
 // ============================================================
+/** 予備動作（WINDUP）を経て突進（DASH）に入るまで進める。入れなければテストを落とす */
+function enterDash(e: ReturnType<typeof createLancer>, ctx: LancerUpdateContext): void {
+  updateLancer(e, 1 / 60, ctx);
+  expect(e.state, "まず予備動作に入る").toBe("WINDUP");
+  const frames = Math.ceil(BALANCE.LANCER.WINDUP_TIME * 60) + 2;
+  for (let i = 0; i < frames && e.state === "WINDUP"; i++) updateLancer(e, 1 / 60, ctx);
+  expect(e.state).toBe("DASH");
+}
+
 describe("敵L「ランサー」（突進型）", () => {
   function ctxFor(stage: ReturnType<typeof makeStage>, target: { x: number; y: number }) {
     const bullets: Bullet[] = [];
@@ -144,8 +157,7 @@ describe("敵L「ランサー」（突進型）", () => {
     const target = { x: 15 * T, y: 5 * T };
     const { ctx } = ctxFor(stage, target);
     e.dashTimer = 0; // すぐ突進させる
-    updateLancer(e, 1 / 60, ctx);
-    expect(e.state).toBe("DASH");
+    enterDash(e, ctx);
     const dashAngle = e.dashAngle;
     // 突進中に標的が真上へ移動しても、突進の向きは変わらない
     ctx.players = [{ x: 15 * T, y: 1 * T, alive: true }];
@@ -160,9 +172,8 @@ describe("敵L「ランサー」（突進型）", () => {
     const e = createLancer(3 * T, 5 * T, rngHalf);
     const { ctx, bullets } = ctxFor(stage, { x: 15 * T, y: 5 * T });
     e.dashTimer = 0;
-    e.fireTimer = 0;
-    updateLancer(e, 1 / 60, ctx);
-    expect(e.state).toBe("DASH");
+    e.fireTimer = 99; // 通常射撃は混ぜない（突進中の発砲だけを見る）
+    enterDash(e, ctx);
     const before = bullets.length;
     for (let i = 0; i < 20; i++) {
       if (e.state !== "DASH") break;
@@ -172,13 +183,21 @@ describe("敵L「ランサー」（突進型）", () => {
     expect(bullets.length).toBeLessThanOrEqual(before + 1);
   });
 
-  it("壁に激突すると硬直する（＝反撃の窓ができる）", () => {
-    // 右端が壁のすぐ手前に置いて、右へ突進させる
+  /** 予備動作の間に標的が横へ逃げ、突進が空振りして右の壁に当たる状況を作る */
+  function dashIntoWall() {
     const stage = makeStage(OPEN);
-    const e = createLancer(17 * T, 5 * T, rngHalf);
-    const { ctx } = ctxFor(stage, { x: 19 * T, y: 5 * T });
+    const e = createLancer(14 * T, 5 * T, rngHalf);
+    const { ctx } = ctxFor(stage, { x: 18 * T, y: 5 * T });
     e.dashTimer = 0;
-    for (let i = 0; i < 60 && e.state !== "STUN"; i++) updateLancer(e, 1 / 60, ctx);
+    updateLancer(e, 1 / 60, ctx);
+    expect(e.state).toBe("WINDUP");
+    ctx.players = [{ x: 18 * T, y: 11 * T, alive: true }]; // 予備動作を見て横へ避けた
+    for (let i = 0; i < 120 && e.state !== "STUN"; i++) updateLancer(e, 1 / 60, ctx);
+    return { e, ctx };
+  }
+
+  it("避けられて壁に激突すると硬直する（＝反撃の窓ができる）", () => {
+    const { e, ctx } = dashIntoWall();
     expect(e.state, "壁にぶつかったら硬直する").toBe("STUN");
     expect(e.stunLeft).toBeGreaterThan(0);
     // 硬直中は動かない
@@ -188,15 +207,50 @@ describe("敵L「ランサー」（突進型）", () => {
   });
 
   it("硬直が明けたら接近に戻る", () => {
-    const stage = makeStage(OPEN);
-    const e = createLancer(17 * T, 5 * T, rngHalf);
-    const { ctx } = ctxFor(stage, { x: 19 * T, y: 5 * T });
-    e.dashTimer = 0;
-    for (let i = 0; i < 60 && e.state !== "STUN"; i++) updateLancer(e, 1 / 60, ctx);
+    const { e, ctx } = dashIntoWall();
     expect(e.state).toBe("STUN");
     const steps = Math.ceil(BALANCE.LANCER.STUN_TIME * 60) + 2;
     for (let i = 0; i < steps; i++) updateLancer(e, 1 / 60, ctx);
     expect(e.state).toBe("APPROACH");
+  });
+
+  it("予備動作の間は動かず撃たない（＝見てから横へずれる時間がある）", () => {
+    const stage = makeStage(OPEN);
+    const e = createLancer(3 * T, 5 * T, rngHalf);
+    const { ctx, bullets } = ctxFor(stage, { x: 15 * T, y: 5 * T });
+    e.dashTimer = 0;
+    e.fireTimer = 0;
+    updateLancer(e, 1 / 60, ctx);
+    expect(e.state).toBe("WINDUP");
+    const x0 = e.x;
+    const shots0 = bullets.length;
+    const frames = Math.floor(BALANCE.LANCER.WINDUP_TIME * 60) - 2;
+    for (let i = 0; i < frames; i++) updateLancer(e, 1 / 60, ctx);
+    expect(e.state, "予備動作は WINDUP_TIME のあいだ続く").toBe("WINDUP");
+    expect(e.x).toBe(x0);
+    expect(bullets.length).toBe(shots0);
+  });
+
+  it("避けなかった相手には体当たりが届き、硬直せずその場で撃つ", () => {
+    // 「避けなかったら相手が勝手に硬直する」では突進の意味が無い
+    const stage = makeStage(OPEN);
+    const e = createLancer(8 * T, 5 * T, rngHalf);
+    const player = { x: 12 * T, y: 5 * T, half: BALANCE.PLAYER.SIZE / 2, alive: true };
+    const bullets: Bullet[] = [];
+    const ctx: LancerUpdateContext = {
+      players: [player],
+      bullets,
+      blockers: [player], // 実ゲームと同じく、プレイヤーは通り抜けできない障害物でもある
+      stage,
+      grace: 0,
+      rng: rngHalf,
+    };
+    e.dashTimer = 0;
+    e.fireTimer = 99;
+    enterDash(e, ctx);
+    for (let i = 0; i < 120 && e.state === "DASH"; i++) updateLancer(e, 1 / 60, ctx);
+    expect(e.state, "硬直しない").toBe("APPROACH");
+    expect(bullets, "至近から1発撃っている").toHaveLength(1);
   });
 
   it("開幕グレース中は突進しない（開幕即突進で理不尽にしない）", () => {
@@ -288,5 +342,233 @@ describe("新しい敵もステージ記号から生成できる", () => {
     expect(stage.spawns.mirror).toHaveLength(1);
     // 敵の湧きタイルは床に置き換わる（既存の仕様）
     expect(stage.grid[2]![3]).toBe(".");
+  });
+});
+
+// ============================================================
+// v0.24.1：レビューで見つかった不具合の再発防止
+// ============================================================
+
+/** 決定的な擬似乱数（実プレイに近い散らばりで動かしたいテスト用） */
+function lcg(seed: number): () => number {
+  let s = seed;
+  return () => {
+    s = (s * 1103515245 + 12345) % 2147483648;
+    return s / 2147483648;
+  };
+}
+
+describe("ランサー：突進の締めの一撃（v0.24.1）", () => {
+  it("通常射撃のタイマーが残っていても、突進を撃ち切ったら必ず撃つ", () => {
+    // 以前は締めの一撃が通常射撃と同じタイマーを見ていて、43回中3回しか出なかった
+    const stage = makeStage(OPEN);
+    const e = createLancer(3 * T, 6 * T, rngHalf);
+    const bullets: Bullet[] = [];
+    const ctx: LancerUpdateContext = {
+      players: [{ x: 16 * T, y: 6 * T, alive: true }],
+      bullets,
+      blockers: [],
+      stage,
+      grace: 0,
+      rng: rngHalf,
+    };
+    e.dashTimer = 0;
+    e.fireTimer = 99; // 通常射撃は当分撃てない状態
+    enterDash(e, ctx);
+    for (let i = 0; i < 120 && e.state === "DASH"; i++) updateLancer(e, 1 / 60, ctx);
+    expect(e.state, "壁に当たらず撃ち切った").toBe("APPROACH");
+    expect(bullets, "締めの一撃が出ている").toHaveLength(1);
+    expect(Math.hypot(bullets[0]!.vx, bullets[0]!.vy)).toBeCloseTo(
+      BALANCE.BULLET.LANCER_BULLET_SPEED,
+      6,
+    );
+  });
+
+  it("通常射撃も GDD どおり 200px/s で撃つ（以前は別の弾速 225px/s を使っていた）", () => {
+    const stage = makeStage(OPEN);
+    const e = createLancer(3 * T, 6 * T, rngHalf);
+    const bullets: Bullet[] = [];
+    const ctx: LancerUpdateContext = {
+      players: [{ x: 16 * T, y: 6 * T, alive: true }],
+      bullets,
+      blockers: [],
+      stage,
+      grace: 0,
+      rng: rngHalf,
+    };
+    e.dashTimer = 99; // 突進はさせない
+    e.fireTimer = 0;
+    for (let i = 0; i < 120 && bullets.length === 0; i++) updateLancer(e, 1 / 60, ctx);
+    expect(bullets).toHaveLength(1);
+    expect(Math.hypot(bullets[0]!.vx, bullets[0]!.vy)).toBeCloseTo(
+      BALANCE.BULLET.LANCER_BULLET_SPEED,
+      6,
+    );
+  });
+});
+
+describe("ランサー：壁のある盤面での動き（v0.24.1）", () => {
+  /** 中央に縦の壁。上下の端だけ通れる */
+  const WALLED = [
+    "####################",
+    "#P.................#",
+    "#..................#",
+    "#.........#........#",
+    "#.........#........#",
+    "#.........#........#",
+    "#.........#........#",
+    "#.........#........#",
+    "#.........#........#",
+    "#.........#........#",
+    "#.........#........#",
+    "#..................#",
+    "#..................#",
+    "####################",
+  ];
+
+  it("射線が通っていない間は突進を始めない（壁へ突っ込んで硬直し続けない）", () => {
+    const stage = makeStage(WALLED);
+    const e = createLancer(4 * T, 6.5 * T, rngHalf);
+    const player = { x: 16 * T, y: 6.5 * T, alive: true };
+    expect(hasLineOfSight(stage, e.x, e.y, player.x, player.y)).toBe(false);
+    const ctx: LancerUpdateContext = {
+      players: [player],
+      bullets: [],
+      blockers: [],
+      stage,
+      grace: 0,
+      rng: rngHalf,
+    };
+    e.dashTimer = 0;
+    for (let i = 0; i < 30; i++) {
+      updateLancer(e, 1 / 60, ctx);
+      if (!hasLineOfSight(stage, e.x, e.y, player.x, player.y)) {
+        expect(e.state, "射線が無いのに突進しない").not.toBe("DASH");
+      }
+    }
+  });
+
+  it("壁を回り込んで射線を取り、突進に持ち込める（一直線に進んで張り付かない）", () => {
+    // 以前は「プレイヤーへ一直線」だったので、壁に張り付いたまま60秒間1発も撃てない面があった
+    const stage = makeStage(WALLED);
+    let reached = 0;
+    for (let seed = 1; seed <= 5; seed++) {
+      const rng = lcg(seed);
+      const e = createLancer(4 * T, 6.5 * T, rng);
+      const player = { x: 16 * T, y: 6.5 * T, alive: true };
+      const ctx: LancerUpdateContext = {
+        players: [player],
+        bullets: [],
+        blockers: [],
+        stage,
+        grace: 0,
+        rng,
+      };
+      for (let i = 0; i < 60 * 60; i++) {
+        updateLancer(e, 1 / 60, ctx);
+        ctx.bullets.length = 0;
+        if (e.state === "DASH") {
+          reached++;
+          break;
+        }
+      }
+    }
+    expect(reached, "5回とも60秒以内に射線を取って突進できる").toBe(5);
+  });
+});
+
+describe("トラッカー：観測が途切れない・飛びを速度と取り違えない（v0.24.1）", () => {
+  it("跳弾狙撃モードの間も標的の観測を続ける", () => {
+    // 以前は直接射撃のときしか観測せず、跳弾狙撃から戻った瞬間に狙いが大きく外れた
+    const stage = makeStage([
+      "##########",
+      "#P.......#",
+      "#........#",
+      "#....#...#",
+      "#....#...#",
+      "#....#...#",
+      "#....#...#",
+      "##########",
+    ]);
+    const rngZero = (): number => 0; // 跳弾狙撃の抽選に必ず当たる
+    const e = createTracker(7.5 * T, 4.5 * T, rngZero);
+    e.state = "AIM";
+    e.fireTimer = 99;
+    const target = { x: 2.5 * T, y: 5.5 * T, alive: true };
+    const ctx = { players: [target], bullets: [] as Bullet[], stage, grace: 0, rng: rngZero };
+    for (let i = 0; i < 60; i++) {
+      target.y -= 1;
+      updateTracker(e, 1 / 60, ctx);
+    }
+    expect(e.ricochetMode, "跳弾狙撃モードに入っている").toBe(true);
+    expect(e.seenY, "その間も標的の位置を追えている").toBeCloseTo(target.y, 6);
+  });
+
+  it("標的の位置が飛んだら推定を捨てる（2人プレイで標的が切り替わった瞬間など）", () => {
+    const e = createTracker(5 * T, 5 * T, rngHalf);
+    const target = { x: 12 * T, y: 5 * T, alive: true };
+    for (let i = 0; i < 30; i++) observeTarget(e, target, 1 / 60);
+    target.y += 200; // 1フレームで 200px＝戦車の動きではありえない
+    observeTarget(e, target, 1 / 60);
+    expect(e.estVx).toBe(0);
+    expect(e.estVy).toBe(0);
+    const aim = leadPoint(e, target, BALANCE.BULLET.TRACKER_BULLET_SPEED);
+    expect(Math.hypot(aim.x - target.x, aim.y - target.y), "狙いは飛ばない").toBeCloseTo(0, 6);
+  });
+
+  it("ふつうの速さの動きは捨てずに追い続ける（しきい値が低すぎない）", () => {
+    const e = createTracker(5 * T, 5 * T, rngHalf);
+    const target = { x: 12 * T, y: 5 * T, alive: true };
+    for (let i = 0; i < 60; i++) {
+      target.y += BALANCE.PLAYER.SPEED / 60;
+      observeTarget(e, target, 1 / 60);
+    }
+    expect(e.estVy).toBeGreaterThan(BALANCE.PLAYER.SPEED * 0.8);
+    expect(BALANCE.TRACKER.LEAD_RESET_SPEED).toBeGreaterThan(BALANCE.PLAYER.SPEED * 2);
+  });
+});
+
+describe("ミラー：ワールドを通した反射（v0.24.1 で追加。world.ts の分岐を通す）", () => {
+  const GRID = ["###############", "#.............#", "#.P.........Y.#", "#.............#", "###############"];
+
+  /** 自機にミラーを撃たせ、決着がつくまで回して起きた出来事を返す */
+  function shootAtMirror(forceArmorAngle: number | null): { events: Set<string>; mirrorAlive: boolean } {
+    const w = new GameWorld([{ name: "t", grid: GRID }], rngHalf, 1, "normal");
+    const mirror = w.enemies[0] as MirrorTank;
+    const events = new Set<string>();
+    let fired = false;
+    let playing = 0;
+    for (let i = 0; i < 60 * 14; i++) {
+      w.grace = 5; // 敵には撃たせない（反射だけを見る）
+      if (forceArmorAngle !== null) mirror.armorAngle = forceArmorAngle;
+      const input = idlePlayerInput();
+      input.aim = { mode: "cursor", x: mirror.x, y: mirror.y };
+      if (w.status === "playing") {
+        playing += 1 / 60;
+        // 装甲がこちらを向ききるのを待ってから1発だけ撃つ
+        if (playing > 6 && !fired) {
+          input.fire = true;
+          fired = true;
+        }
+      }
+      w.update(1 / 60, [input]);
+      for (const ev of w.events) events.add(ev);
+      if (events.has("playerHit") || events.has("tankDestroyed")) break;
+    }
+    return { events, mirrorAlive: mirror.alive };
+  }
+
+  it("正面から撃つと弾が返ってきて自分に当たる", () => {
+    const r = shootAtMirror(null); // 装甲は自機の方を向いている
+    expect(r.events.has("armorReflect")).toBe(true);
+    expect(r.events.has("playerHit"), "返ってきた弾で自滅する").toBe(true);
+    expect(r.mirrorAlive).toBe(true);
+  });
+
+  it("装甲が向いていない側から当たれば普通に倒せる", () => {
+    const r = shootAtMirror(0); // 装甲は右向き＝左にいる自機に背を向けている
+    expect(r.events.has("armorReflect")).toBe(false);
+    expect(r.events.has("tankDestroyed")).toBe(true);
+    expect(r.mirrorAlive).toBe(false);
   });
 });
