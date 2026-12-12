@@ -9,7 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "generate:missions": "vitest run --config scripts/vitest.gen.config.ts"
   },
   "dependencies": {
     "phaser": "^3.90.0"

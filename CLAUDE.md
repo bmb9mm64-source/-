@@ -58,7 +58,10 @@ src/                 … 本実装（Phaser + TS）。core/ は Phaser 非依存
                          core/enemyRegistry.ts … 生成・更新・配色の1エントリ
                          config/balance.ts     … 調整値と配色
 tests/               … Vitest の単体テスト（ミッションの機械検証を含む）
-scripts/             … 開発用ツール（generateMissions.ts＝M17〜M50 の生成器。ゲーム本体からは import しない）
+scripts/             … 開発用ツール（ゲーム本体からは import しない）
+                         generateMissions.ts … M17〜M50 の生成器（`npm run generate:missions` で実行）
+                         stageMetrics.ts     … 盤面の物差し（爆破する価値のある X・檻・隘路・ミラーの側面）。
+                                               生成器と tests/missionsGenMetrics.test.ts が同じ関数で測る
 index.html / package.json / tsconfig.json / vite.config.ts … ビルド構成
 ```
 
