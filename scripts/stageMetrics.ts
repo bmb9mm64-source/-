@@ -153,6 +153,24 @@ export function isUsefulBreach(g: GridLike, c: number, r: number, reach: Set<str
   return false;
 }
 
+/** 移動する敵に必要な可動域 [マス]（これより狭いと、その場で足踏みするだけになる） */
+export const MIN_MOVER_AREA = 30;
+
+/**
+ * 移動する敵が (c0, r0) から実際に動き回れるマスの数（GDD §7 v0.24.2）。
+ *
+ * **動かない敵がいるマスは壁として数える**。戦車どうしはすり抜けられないので、
+ * 幅1の出入口の前に動かない敵が居座ると、その奥の敵は倒されるまで外へ出られない。
+ * v0.24.1 までは地形だけで測っていたため、M49 でチェイサーが 9 マスの小部屋に
+ * 閉じ込められていた（地形の上では 162 マス動けることになっていた）。
+ */
+export function moverArea(g: GridLike, c0: number, r0: number): number {
+  const withBodies = g.map((row) =>
+    Array.from(row, (ch) => (STATIONARY.includes(ch) ? "#" : ch)),
+  );
+  return reachableFrom(withBodies, c0, r0).size;
+}
+
 /** 盤面の内側にある指定タイルの位置 */
 export function cellsOf(g: GridLike, ch: string): [number, number][] {
   const out: [number, number][] = [];

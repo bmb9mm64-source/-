@@ -13,11 +13,13 @@
  * 調整値（BALANCE.SENTRY など）はそのまま渡せるよう、必要なキーだけを要求する
  * 構造的な型で受ける（CLAUDE.md「調整値は balance.ts に集約」を崩さないため）。
  */
+import { BALANCE } from "../config/balance";
 import type { Bullet, BulletSpawnConfig } from "./bullet";
 import { liveBulletCount, spawnBullet } from "./bullet";
 import { angleDiff, randRange, type Rng, rotateToward } from "./mathUtils";
+import { nextWaypoint } from "./pathfind";
 import type { ParsedStage } from "./stage";
-import { moveTank, type TankBlocker } from "./tank";
+import { moveTank, type TankBlocker, tanksOverlap } from "./tank";
 import type { TargetInfo } from "./targeting";
 import type { TankBody, Vec2 } from "./types";
 
@@ -164,7 +166,7 @@ export interface MoveState extends TankBody {
 }
 
 /**
- * 目標点へ直進する移動（敵B・D・F・S 共通）。
+ * 目標点へ直進する移動（敵B・D・S 共通。敵F・L は v0.24.2 から stepAlongPath）。
  * 到達時・引き直し時間切れ・行き詰まり継続時に pickTarget() で目標を引き直す。
  * pickTarget が null を返した場合は引き直しを見送る（チェイサーで生存者がいないとき）。
  */
@@ -188,10 +190,35 @@ export function stepToTarget(
   const distToTarget = Math.hypot(e.target.x - e.x, e.target.y - e.y);
   if (e.retargetTimer <= 0 || distToTarget < cfg.ARRIVE_DIST) retarget();
 
+  // 壁・他戦車に阻まれてほとんど進めない状態が続いたら目標を引き直す
+  advanceOrGiveUp(e, dt, cfg, cfg.ARRIVE_DIST, blockers, stage, () => {
+    const before = e.retargetTimer;
+    retarget();
+    return e.retargetTimer !== before; // 引き直せたか
+  });
+}
+
+/** 「ほとんど進めなかった」とみなす割合（進みたかった距離に対して） */
+const BLOCKED_RATIO = 0.5;
+
+/**
+ * e.target へ1フレーム分進み、行き詰まりを数える（stepToTarget / stepAlongPath の共通部分）。
+ * e.target まで arriveDist 以内なら着いたものとして動かない。進めない状態が STUCK_TIME 続いたら onStuck() を呼ぶ。onStuck が true（＝目標を変えられた）を
+ * 返したときだけ計測をリセットする。
+ */
+function advanceOrGiveUp(
+  e: MoveState,
+  dt: number,
+  cfg: MoveConfig,
+  arriveDist: number,
+  blockers: readonly TankBlocker[],
+  stage: ParsedStage,
+  onStuck: () => boolean,
+): void {
   const dx = e.target.x - e.x;
   const dy = e.target.y - e.y;
   const dist = Math.hypot(dx, dy);
-  if (dist <= cfg.ARRIVE_DIST) return;
+  if (dist <= arriveDist) return;
 
   const step = Math.min(cfg.SPEED * dt, dist);
   const prevX = e.x;
@@ -199,17 +226,83 @@ export function stepToTarget(
   moveTank(e, (dx / dist) * step, (dy / dist) * step, blockers, stage);
   e.bodyAngle = rotateToward(e.bodyAngle, Math.atan2(dy, dx), cfg.BODY_TURN_SPEED * dt);
 
-  // 壁・他戦車に阻まれてほとんど進めない状態が続いたら目標を引き直す
-  if (Math.hypot(e.x - prevX, e.y - prevY) < step * 0.5) {
+  if (Math.hypot(e.x - prevX, e.y - prevY) < step * BLOCKED_RATIO) {
     e.stuckTimer += dt;
-    if (e.stuckTimer >= cfg.STUCK_TIME) {
-      const before = e.retargetTimer;
-      retarget();
-      if (e.retargetTimer !== before) e.stuckTimer = 0; // 引き直せたときだけ計測をリセット
-    }
+    if (e.stuckTimer >= cfg.STUCK_TIME && onStuck()) e.stuckTimer = 0;
   } else {
     e.stuckTimer = 0;
   }
+}
+
+/** 経路をたどって移動する敵の状態（target は「次の中継点」、goal が最終的な目的地） */
+export interface PathState extends MoveState {
+  goal: Vec2; // 目的地（px）。ここへの道順を解いて、target に次の中継点を入れる
+}
+
+/**
+ * 目的地へ**壁を回り込みながら**進む移動（敵F・L。GDD §6 v0.24.2）。
+ *
+ * stepToTarget との違いは「目標へ一直線」ではなく道順をたどること。
+ *   - 目的地（goal）は pickGoal() で決める。到達時・行き詰まり継続時に引き直す（stepToTarget と同じ）
+ *   - 引き直し時間が切れたときは、**goalStillGood() が true なら目的地を変えない**。
+ *     道順をたどる移動は、目的地まで何秒もかかることがある（長い壁を回り込むとき）。
+ *     時間切れのたびに目的地を変えると、壁のこちら側と向こう側の目的地を行ったり来たりして
+ *     いつまでも回り込めない（蛇行の面 M47 で、60秒かけても3回中2回はプレイヤーの列に入れなかった）。
+ *     時間切れは「標的が動いて目的地が的外れになっていないか」を確かめる機会として使う
+ *   - 進む先（target）は nextWaypoint() が返す中継点。中継点に着くたびに解き直す。
+ *     中継点は**ぴったり**踏む（WAYPOINT_ARRIVE_DIST）。目的地と同じ粗さ（ARRIVE_DIST＝8px）で
+ *     「着いた」ことにすると、通路の中心から数 px ずれたまま止まり、車体の角が壁に掛かって
+ *     次のマスへ曲がれなくなる（車体 28px に対して通路は 32px＝余裕は片側 2px しか無い）
+ *   - 目的地への道が無いとき（穴の向こうなど）は目的地へ直進する＝従来の動きに戻る。
+ *     その場で目的地を引き直し続けると、道の無い面で毎フレーム乱数を消費してしまうため
+ */
+export function stepAlongPath(
+  e: PathState,
+  dt: number,
+  cfg: MoveConfig,
+  blockers: readonly TankBlocker[],
+  stage: ParsedStage,
+  rng: Rng,
+  pickGoal: () => Vec2 | null,
+  goalStillGood: () => boolean,
+): void {
+  const rollInterval = (): number =>
+    randRange(rng, cfg.RETARGET_INTERVAL_MIN, cfg.RETARGET_INTERVAL_MAX);
+  const steer = (): void => {
+    // ほかの戦車は道をふさぐものとして解く。ただし目的地の上にいる戦車は数えない
+    // （ランサーの目的地は標的そのもの。そこへ向かっているのに「ふさがれている」ことになってしまう）
+    const others = blockers.filter(
+      (b) => b !== e && b.alive && !tanksOverlap(e.goal.x, e.goal.y, 0, b),
+    );
+    e.target = nextWaypoint(stage, e.x, e.y, e.goal.x, e.goal.y, e.half, others) ?? e.goal;
+  };
+  const regoal = (): boolean => {
+    const next = pickGoal();
+    if (!next) return false;
+    e.goal = next;
+    e.retargetTimer = rollInterval();
+    steer();
+    return true;
+  };
+
+  e.retargetTimer -= dt;
+  const within = (p: Vec2, d: number): boolean => Math.hypot(p.x - e.x, p.y - e.y) <= d;
+  const waypointDist = BALANCE.PATH.WAYPOINT_ARRIVE_DIST;
+  if (within(e.goal, cfg.ARRIVE_DIST)) {
+    regoal();
+  } else if (e.retargetTimer <= 0) {
+    if (goalStillGood()) {
+      // 目的地はそのまま。道順だけ解き直す（回避で道から外れた直後もここを通る）
+      e.retargetTimer = rollInterval();
+      steer();
+    } else {
+      regoal();
+    }
+  } else if (within(e.target, waypointDist)) {
+    steer();
+  }
+
+  advanceOrGiveUp(e, dt, cfg, waypointDist, blockers, stage, regoal);
 }
 
 // --- 6. プレイヤー弾からの回避 --------------------------------------------

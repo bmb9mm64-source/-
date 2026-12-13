@@ -3,6 +3,7 @@
  * 移動・回避は敵B「ローバー」の WANDER/DODGE 構造の流用（手順は enemyAi.ts に集約）。差分：
  *   - 移動 130px/s。徘徊ではなく**プレイヤー追跡**。ただし詰めきらず、最寄り生存プレイヤーから
  *     **3〜6タイル離れた**床タイルを目標に選び、1.0〜2.0 s ごとに引き直し続ける（v0.24）
+ *   - 目標へは**壁を回り込んで**進む（v0.24.2。まっすぐ走れるならまっすぐ、だめなら最短の道順）
  *   - 照準 200°/s
  *   - 弾 225px/s（難易度弾速倍率の対象）・反射1回・同時2発・発射間隔 平均 0.85±0.3 s（難易度倍率対象）
  *   - 回避はローバーと同方式だが**成功率50%固定**（難易度対象外。GDD §6 v0.9）
@@ -14,10 +15,10 @@ import { type DifficultyMods, NORMAL_MODS } from "./difficulty";
 import {
   createEnemyBody,
   type DodgeState,
-  type MoveState,
+  type PathState,
   rollFireInterval,
+  stepAlongPath,
   stepDodge,
-  stepToTarget,
   tryEnemyFire,
   tryStartDodge,
 } from "./enemyAi";
@@ -31,7 +32,7 @@ import type { Vec2 } from "./types";
 export type ChaserFsmState = "CHASE" | "DODGE";
 
 /** チェイサー戦車 */
-export interface ChaserTank extends MoveState, DodgeState {
+export interface ChaserTank extends PathState, DodgeState {
   kind: "chaser";
   state: ChaserFsmState;
   fireTimer: number; // 次に撃てるまでの残り時間 [s]
@@ -54,6 +55,7 @@ export function createChaser(
     state: "CHASE",
     fireTimer: rollFireInterval(rng, BALANCE.CHASER, mods.fireIntervalMult),
     target: { x, y },
+    goal: { x, y },
     retargetTimer: 0,
     stuckTimer: 0,
     dodgeTimer: 0,
@@ -67,7 +69,7 @@ export function createChaser(
  *
  * anchor（最寄り生存プレイヤー）を中心とする **円環**（minTiles〜maxTiles）から
  * ランダムに床タイルを引き、その中心を返す。一定回数試して床が引けなければ
- * anchor の位置そのもの（＝プレイヤーへ直進。壁は moveTank ＋行き詰まり検知で解決）を返す。
+ * anchor の位置そのもの（＝プレイヤーへ向かう）を返す。
  *
  * v0.24 で「±rangeTiles の正方形」から円環に変えた。正方形だと距離0のタイルも引けてしまい、
  * **至近距離まで詰めてそのまま撃たれるだけの的**になっていたため（GDD §6 の強化理由）。
@@ -99,6 +101,20 @@ export function pickChaseTarget(
     }
   }
   return { x: anchor.x, y: anchor.y };
+}
+
+/**
+ * いまの目的地が、まだ標的の円環（間合い）の中にあるか（GDD §6 v0.24.2）。
+ * 標的が動いて目的地が近すぎ・遠すぎになったら false＝引き直す。
+ * 目標はタイル単位に丸めて選ぶので、円環の縁から GOAL_KEEP_MARGIN_TILES ぶんは許容する。
+ */
+export function goalInRing(goal: Vec2, anchor: Vec2, tile: number): boolean {
+  const c = BALANCE.CHASER;
+  const tiles = Math.hypot(goal.x - anchor.x, goal.y - anchor.y) / tile;
+  return (
+    tiles >= c.CHASE_MIN_TILES - c.GOAL_KEEP_MARGIN_TILES &&
+    tiles <= c.CHASE_MAX_TILES + c.GOAL_KEEP_MARGIN_TILES
+  );
 }
 
 /** updateChaser に渡す周辺情報 */
@@ -144,11 +160,19 @@ export function updateChaser(e: ChaserTank, dt: number, ctx: ChaserUpdateContext
       e.retargetTimer = 0; // 回避後は追跡目標を引き直す
     }
   } else {
-    // CHASE：1.0〜2.0 s ごと（到達時・行き詰まり時も）に最寄り生存プレイヤー周辺の床タイルを
-    // 目標に引き直し、目標へ直進する（生存者がいなければ引き直しを見送る）
+    // CHASE：最寄り生存プレイヤー周辺（円環）の床タイルを目的地にして、壁を回り込みながら向かう。
+    // 着いたら・行き詰まったら引き直す。1.0〜2.0 s ごとに「目的地がまだ円環の中か」を確かめ、
+    // 標的が動いて外れていたら引き直す（生存者がいなければ引き直しを見送る）
     const anchor = nearestAlive(e.x, e.y, ctx.players);
-    stepToTarget(e, dt, c, ctx.blockers, ctx.stage, ctx.rng, () =>
-      anchor ? pickChaseTarget(ctx.stage, ctx.rng, anchor) : null,
+    stepAlongPath(
+      e,
+      dt,
+      c,
+      ctx.blockers,
+      ctx.stage,
+      ctx.rng,
+      () => (anchor ? pickChaseTarget(ctx.stage, ctx.rng, anchor) : null),
+      () => anchor !== null && goalInRing(e.goal, anchor, ctx.stage.tile),
     );
   }
 
