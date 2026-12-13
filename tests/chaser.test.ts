@@ -1,9 +1,10 @@
 /**
  * 敵F「チェイサー」のテスト（決定的な乱数を注入。GDD §6 v0.9）。
- * - 追跡目標は最寄り生存プレイヤーの周辺（±3タイル以内）の床タイルから選ばれる
- * - 追跡によりプレイヤーとの距離が縮む（110px/s・フレームレート非依存）
- * - 発射間隔 平均 1.0±0.3 s・同時1発・弾 225px/s
+ * - 追跡目標は最寄り生存プレイヤーを中心とする円環（3〜6タイル）の床タイルから選ばれる（v0.24）
+ * - 追跡によりプレイヤーとの距離が縮む（フレームレート非依存）
+ * - 発射間隔・同時発射数・弾速は balance.ts の値どおり
  * - 回避はローバーと同方式・成功率50%固定（難易度対象外）
+ * - 壁を回り込んで射線を取る／幅1の通路で止まらない／向かっている目的地をむやみに変えない（v0.24.2）
  */
 import { describe, expect, it } from "vitest";
 import { BALANCE } from "../src/config/balance";
@@ -12,10 +13,13 @@ import {
   type ChaserUpdateContext,
   chaserNextInterval,
   createChaser,
+  goalInRing,
   pickChaseTarget,
   updateChaser,
 } from "../src/core/chaser";
 import { resolveDifficulty } from "../src/core/difficulty";
+import { stepAlongPath } from "../src/core/enemyAi";
+import { hasLineOfSight } from "../src/core/los";
 import { makeBullet, makeStage } from "./helpers";
 
 const T = 32;
@@ -198,5 +202,189 @@ describe("チェイサーAI（GDD §6 v0.9／v0.24 強化）", () => {
     });
     updateChaser(e, 0.01, ctx);
     expect(e.state).toBe("DODGE"); // チェイサーは難易度によらず50%固定（GDD §6 v0.9）
+  });
+});
+
+// ============================================================
+// v0.24.2：壁を回り込む（以前は目標へ一直線で、壁の向こうの目標へは張り付いて止まっていた）
+
+/** 決定的な擬似乱数（種ごとに違う並び） */
+function lcg(seed: number): () => number {
+  let s = seed;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+/** 中央を縦の壁が仕切り、いちばん下の1マスだけ通れる（一直線の移動では越えられない形） */
+const DIVIDED = [
+  "####################",
+  "#P.......#.........#",
+  "#........#.........#",
+  "#........#.........#",
+  "#........#.........#",
+  "#........#.........#",
+  "#........#.........#",
+  "#........#.........#",
+  "#........#.........#",
+  "#........#.........#",
+  "#........#.........#",
+  "#........#.........#",
+  "#..................#",
+  "####################",
+];
+const center = (c: number, r: number): { x: number; y: number } => ({
+  x: c * T + T / 2,
+  y: r * T + T / 2,
+});
+
+describe("チェイサーは壁を回り込む（GDD §6 v0.24.2）", () => {
+  it("長い壁の向こうにいるプレイヤーへ、回り込んで射線を取る", () => {
+    const stage = makeStage(DIVIDED);
+    const player = { ...center(16, 2), alive: true };
+    for (let seed = 1; seed <= 5; seed++) {
+      const rng = lcg(seed);
+      const start = center(3, 2);
+      const e = createChaser(start.x, start.y, rng);
+      const ctx = makeCtx({ players: [player], stage, rng, grace: 99 }); // 撃たせず動きだけを見る
+      let gotLos = false;
+      for (let i = 0; i < 60 * 30 && !gotLos; i++) {
+        updateChaser(e, 1 / 60, ctx);
+        gotLos = hasLineOfSight(stage, e.x, e.y, player.x, player.y);
+      }
+      expect(gotLos, `seed ${seed}：30秒以内に射線が取れること`).toBe(true);
+    }
+  });
+
+  it("幅1の通路の角で止まらない（中心からずれた位置から出発しても曲がりきる）", () => {
+    // 中継点を粗い距離（8px）で「着いた」ことにしていると、中心の 6px 手前で止まったまま
+    // 車体の角が壁に掛かって曲がれず、行き詰まりにも数えられずに固まった
+    const stage = makeStage([
+      "########",
+      "#P.....#",
+      "######.#",
+      "#......#",
+      "#.######",
+      "#......#",
+      "########",
+    ]);
+    const start = { x: center(1, 1).x + 6, y: center(1, 1).y };
+    const e = createChaser(start.x, start.y, rngHalf);
+    const goal = center(6, 5);
+    let picks = 0;
+    for (let i = 0; i < 60 * 10; i++) {
+      stepAlongPath(
+        e,
+        1 / 60,
+        BALANCE.CHASER,
+        [],
+        stage,
+        rngHalf,
+        () => {
+          picks++;
+          return goal;
+        },
+        () => true,
+      );
+    }
+    expect(Math.hypot(e.x - goal.x, e.y - goal.y)).toBeLessThanOrEqual(BALANCE.CHASER.ARRIVE_DIST);
+    expect(e.stuckTimer).toBe(0);
+    expect(picks).toBeGreaterThan(0);
+  });
+
+  it("向かっている途中の目的地は、円環の中にある限り時間切れでも変えない", () => {
+    // 回り込みには何秒もかかる。時間切れ（1〜2秒）のたびに目的地を変えると、
+    // 壁のこちら側と向こう側を行ったり来たりして、いつまでも回り込めない
+    const stage = makeStage(DIVIDED);
+    const start = center(3, 2);
+    const goal = center(16, 2); // 壁の向こう。道のりは 30 マス以上
+    const run = (stillGood: boolean): number => {
+      const e = createChaser(start.x, start.y, rngHalf);
+      let picks = 0;
+      for (let i = 0; i < 60 * 5; i++) {
+        stepAlongPath(
+          e,
+          1 / 60,
+          BALANCE.CHASER,
+          [],
+          stage,
+          rngHalf,
+          () => {
+            picks++;
+            return goal;
+          },
+          () => stillGood,
+        );
+      }
+      return picks;
+    };
+    expect(run(true)).toBe(1); // 最初の1回だけ
+    expect(run(false)).toBeGreaterThanOrEqual(3); // 外れたなら時間切れのたびに引き直す
+  });
+
+  it("道が無い目的地（穴の向こう）へは直進に戻り、毎フレーム引き直したりしない", () => {
+    const stage = makeStage([
+      "############",
+      "#P...H.....#",
+      "#....H.....#",
+      "#....H.....#",
+      "############",
+    ]);
+    const start = center(2, 2);
+    const e = createChaser(start.x, start.y, rngHalf);
+    const goal = center(9, 2);
+    let picks = 0;
+    const frames = 60 * 2;
+    for (let i = 0; i < frames; i++) {
+      stepAlongPath(
+        e,
+        1 / 60,
+        BALANCE.CHASER,
+        [],
+        stage,
+        rngHalf,
+        () => {
+          picks++;
+          return goal;
+        },
+        () => true,
+      );
+    }
+    // 穴の手前まで進んで止まる。引き直しは「行き詰まり」のたび（0.25秒ごと）だけ
+    expect(e.x).toBeGreaterThan(start.x + T);
+    expect(e.x).toBeLessThan(5 * T);
+    expect(picks).toBeLessThan(frames / 4);
+  });
+
+  it("通路の途中に動かない敵がいても、別の道から回り込む", () => {
+    // 地形だけで道順を解くと、近道に居座る砲台に突き当たったまま動けなくなった
+    // （行き詰まって目的地を引き直しても、同じ近道が選ばれ続けるため）
+    const stage = makeStage([
+      "###########",
+      "#P........#",
+      "#.#######.#",
+      "#.#######.#",
+      "#.........#",
+      "###########",
+    ]);
+    const start = center(1, 1);
+    const goal = center(9, 1);
+    const e = createChaser(start.x, start.y, rngHalf);
+    const sentry = { ...center(5, 1), half: e.half, alive: true }; // 上の通路の真ん中
+    for (let i = 0; i < 60 * 15; i++) {
+      stepAlongPath(e, 1 / 60, BALANCE.CHASER, [e, sentry], stage, rngHalf, () => goal, () => true);
+    }
+    expect(Math.hypot(e.x - goal.x, e.y - goal.y)).toBeLessThanOrEqual(BALANCE.CHASER.ARRIVE_DIST);
+  });
+
+  it("目的地が円環の中かどうか（縁から1タイルは許容）", () => {
+    const anchor = center(10, 6);
+    const at = (tiles: number) => ({ x: anchor.x + tiles * T, y: anchor.y });
+    expect(goalInRing(at(4), anchor, T)).toBe(true);
+    expect(goalInRing(at(2), anchor, T)).toBe(true); // 内側の縁 3 − 許容 1
+    expect(goalInRing(at(7), anchor, T)).toBe(true); // 外側の縁 6 ＋ 許容 1
+    expect(goalInRing(at(1.5), anchor, T)).toBe(false); // 近すぎ（標的が寄ってきた）
+    expect(goalInRing(at(8), anchor, T)).toBe(false); // 遠すぎ（標的が離れた）
   });
 });

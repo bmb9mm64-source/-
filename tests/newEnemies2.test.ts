@@ -572,3 +572,37 @@ describe("ミラー：ワールドを通した反射（v0.24.1 で追加。world
     expect(r.mirrorAlive).toBe(false);
   });
 });
+
+// ============================================================
+describe("ランサー：角で減速しない（v0.24.2）", () => {
+  it("幅1の通路の角を2つ曲がっても、ほぼ道のりどおりの時間で着く", () => {
+    // 以前は「次の1マス」へ 8px 手前で着いたことにして次へ曲がっていたので、
+    // 車体の角が壁に掛かり、角ごとに 0.7 秒ほど壁をこすって減速していた
+    const stage = makeStage([
+      "##########",
+      "#........#",
+      "########.#",
+      "#P.......#",
+      "##########",
+    ]);
+    const e = createLancer(1.5 * T, 1.5 * T, rngHalf);
+    const player = { x: 1.5 * T, y: 3.5 * T, alive: true };
+    const ctx: LancerUpdateContext = {
+      players: [player],
+      bullets: [],
+      blockers: [],
+      stage,
+      grace: 99, // 撃たせず動きだけを見る
+      rng: rngHalf,
+    };
+    let seconds = 0;
+    while (!hasLineOfSight(stage, e.x, e.y, player.x, player.y) && seconds < 20) {
+      updateLancer(e, 1 / 60, ctx);
+      seconds += 1 / 60;
+    }
+    // 射線が通るのは下の通路へ降りきる手前。そこまでの道のりは 右へ7マス＋下へ約1.5マス
+    const ideal = (8.5 * T) / BALANCE.LANCER.SPEED;
+    expect(seconds).toBeGreaterThan(ideal * 0.9);
+    expect(seconds).toBeLessThan(ideal * 1.15);
+  });
+});

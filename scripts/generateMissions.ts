@@ -12,7 +12,7 @@
  *   5. プレイヤーが到達できる全マスから見て、**各敵に攻撃手段がある**（直射または跳弾）
  *   6. 敵E・敵G に対して**安全に立てるマスが1割以上**残っている（逃げ場の確保）
  *   7. プレイヤーの到達範囲が十分広い（閉じ込め防止）
- *   8. 移動する敵（B・D・F・S・L）の周囲に動ける床がある（袋小路の禁止）
+ *   8. 移動する敵（B・D・F・S・L）の周囲に動ける床がある（袋小路の禁止。動かない敵は壁として数える）
  *   9. 地雷が活きる：移動する敵が1体以上／**爆破する価値のある** X が2つ以上／幅1の隘路が6マス以上
  *  10. 敵Y（ミラー）には、装甲の範囲の外に届く跳弾の位置がある
  *  11. 檻の型（cages）では、敵が1体以上、檻の中にいる
@@ -35,9 +35,11 @@ import {
   countNarrowCells,
   isCagedCell,
   isUsefulBreach,
+  MIN_MOVER_AREA,
   MIN_NARROW_CELLS,
   MIN_USEFUL_X,
   mirrorFlankable,
+  moverArea,
   MOVERS,
   reachableFrom,
   STATIONARY,
@@ -426,8 +428,8 @@ function validate(g: Grid, kinds: string[], terrain: TerrainKind): boolean {
     ...stage.spawns.lancer,
   ];
   for (const m of movers) {
-    const area = reachableFrom(g, Math.floor(m.x / T), Math.floor(m.y / T));
-    if (area.size < 30) return false;
+    // 動かない敵のいるマスは壁として測る（出入口に居座られると奥の敵が出られない。GDD §7 v0.24.2）
+    if (moverArea(g, Math.floor(m.x / T), Math.floor(m.y / T)) < MIN_MOVER_AREA) return false;
   }
 
   // --- 地雷が活きる条件（GDD §7 v0.24） ---

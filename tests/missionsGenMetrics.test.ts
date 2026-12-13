@@ -12,9 +12,11 @@ import {
   FIRST_GENERATED_MISSION,
   isCagedCell,
   isUsefulBreach,
+  MIN_MOVER_AREA,
   MIN_NARROW_CELLS,
   MIN_USEFUL_X,
   mirrorFlankable,
+  moverArea,
   MOVERS,
   reachableFrom,
   TERRAIN_CYCLE,
@@ -60,6 +62,15 @@ describe("出荷データ M17〜M50 の測り直し", () => {
     const symbols = grid.join("");
     expect(MOVERS.some((k) => symbols.includes(k))).toBe(true);
     expect(countNarrowCells(grid, reach)).toBeGreaterThanOrEqual(MIN_NARROW_CELLS);
+  });
+
+  it.each(cases)("M$n：移動する敵は、動かない敵に出口を塞がれていない", ({ grid }) => {
+    grid.forEach((row, r) => {
+      [...row].forEach((ch, c) => {
+        if (!MOVERS.includes(ch)) return;
+        expect(moverArea(grid, c, r), `${ch}(${c},${r})`).toBeGreaterThanOrEqual(MIN_MOVER_AREA);
+      });
+    });
   });
 
   it.each(cases)("M$n：ミラーがいれば、装甲の外に届く跳弾の位置がある", ({ grid }) => {
@@ -136,6 +147,19 @@ describe("物差しそのものの確認", () => {
   it("プレイヤーが近づけない場所の壁は数えない", () => {
     const reach = new Set<string>(); // どこにも立てない想定
     expect(isUsefulBreach(divided, 4, 1, reach)).toBe(false);
+  });
+
+  it("可動域：出入口に動かない敵がいると、奥の敵は外へ出られない", () => {
+    const room = (door: string): string[] => [
+      "#########",
+      "#F..#...#",
+      `#...${door}...#`,
+      "#...#...#",
+      "#########",
+    ];
+    expect(moverArea(room("."), 1, 1)).toBe(19); // 左 9 ＋ 出入口 1 ＋ 右 9
+    expect(moverArea(room("A"), 1, 1)).toBe(9); // 出入口に砲台が居座る＝左の部屋だけ
+    expect(moverArea(room("B"), 1, 1)).toBe(19); // 動く敵はどいてくれるので塞がない
   });
 
   it("檻の判定：出入口が上下左右に1つだけの小部屋", () => {

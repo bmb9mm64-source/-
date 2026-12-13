@@ -38,13 +38,12 @@ import {
 import { type DifficultyMods, NORMAL_MODS } from "./difficulty";
 import {
   createEnemyBody,
-  type MoveState,
+  type PathState,
   rollFireInterval,
-  stepToTarget,
+  stepAlongPath,
   tryEnemyFire,
 } from "./enemyAi";
 import { type Rng, rotateToward } from "./mathUtils";
-import { nextStepToward } from "./pathfind";
 import type { ParsedStage } from "./stage";
 import { moveTank, type TankBlocker } from "./tank";
 import { nearestAlive, selectTarget, type TargetInfo } from "./targeting";
@@ -53,7 +52,7 @@ import { nearestAlive, selectTarget, type TargetInfo } from "./targeting";
 export type LancerFsmState = "APPROACH" | "WINDUP" | "DASH" | "STUN";
 
 /** ランサー戦車 */
-export interface LancerTank extends MoveState {
+export interface LancerTank extends PathState {
   kind: "lancer";
   state: LancerFsmState;
   fireTimer: number; // 通常射撃の残り時間 [s]
@@ -88,6 +87,7 @@ export function createLancer(
     dashAngle: 0,
     stunLeft: 0,
     target: { x, y },
+    goal: { x, y },
     retargetTimer: 0,
     stuckTimer: 0,
   };
@@ -201,9 +201,18 @@ export function updateLancer(e: LancerTank, dt: number, ctx: LancerUpdateContext
   const closeEnough =
     pick.hasLos && Math.hypot(p.x - e.x, p.y - e.y) <= c.APPROACH_STOP_TILES * ctx.stage.tile;
   if (anchor && !closeEnough) {
-    // 目標は「最短経路の次の1マス」。着くたび（と行き詰まったとき）に解き直す
-    stepToTarget(e, dt, c, ctx.blockers, ctx.stage, ctx.rng, () =>
-      nextStepToward(ctx.stage, e.x, e.y, anchor.x, anchor.y),
+    // 目的地は標的のいまの位置。壁を回り込みながら向かい、1.0〜2.0 s ごとに位置を取り直す
+    // （v0.24.2 でチェイサーと同じ stepAlongPath に揃えた。以前は「次の1マス」を目標にして直進する
+    //   方式で、角を曲がるたびに車体が壁に掛かって 0.7 秒ほど減速していた）
+    stepAlongPath(
+      e,
+      dt,
+      c,
+      ctx.blockers,
+      ctx.stage,
+      ctx.rng,
+      () => ({ x: anchor.x, y: anchor.y }),
+      () => false, // 標的は動くので、時間切れのたびに位置を取り直す
     );
   }
   tryEnemyFire(
